@@ -1,0 +1,37 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
+version: '3'
+
+tasks:
+  copier-update:
+    desc: Pull the latest updates from the upstream copier template into this repo
+    cmds:
+      - task: _copier-update
+        vars:
+          REF_FLAG: ''
+
+  copier-update-from-ref:
+    desc: Pull updates from a specific ref of the upstream copier template, e.g. `task copier-update-from-ref REF=some-branch`
+    requires:
+      vars: [REF]
+    cmds:
+      - task: _copier-update
+        vars:
+          REF_FLAG: --vcs-ref {{.REF | shellQuote}}
+
+  _copier-update:
+    internal: true
+    cmds:
+      - copier update --answers-file .config/.copier-answers.yml --trust --conflict rej --defaults {{.REF_FLAG}}
+      - |
+        echo "Reviewers should be able to skim the update commit and study the fixes. So one commit holds copier's output, the resolved .rej conflicts and every mechanical fix: lock files, formatting, the devcontainer hash. A hook that still fails is skipped by name with SKIP=<hook id>, and the commit message names it and the later fix; never --no-verify. Each hand-made fix for a remaining hook failure goes in a later commit."
+
+  prune-copier-rejects:
+    desc: Delete .rej files whose target file is unchanged, failing if any real conflict is left to resolve
+    cmds:
+      - python3 ./.config/taskfiles/scripts/delete_false_positive_rej.py

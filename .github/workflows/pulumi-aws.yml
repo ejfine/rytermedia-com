@@ -1,3 +1,10 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
 name: Pulumi Advanced Test Env on AWS
 
 on:
@@ -49,15 +56,18 @@ on:
         required: false
         default: false
         type: boolean
-      PULUMI_DESTROY:
+      PULUMI_DESTROY_BEFORE:
+        description: 'Destroy the stack before anything else runs on it, to clear what an earlier run left behind. Passes when the stack does not exist yet'
         required: false
         default: false
         type: boolean
-      SKIP_INITIAL_PULUMI_DESTROY:
+      PULUMI_DESTROY_AFTER:
+        description: 'Destroy the stack at the end of the job. Does not run when an earlier step failed'
         required: false
         default: false
         type: boolean
-      SKIP_FINAL_PULUMI_DESTROY:
+      SKIP_PULUMI_CHECKPOINTS:
+        description: 'Save the Pulumi state once, when each operation ends, instead of before and after every resource. Much faster for a stack with many resources, but if the runner dies partway, whatever it created is missing from the state and has to be deleted by hand. Only allowed with PULUMI_DESTROY_BEFORE or PULUMI_DESTROY_AFTER'
         required: false
         default: false
         type: boolean
@@ -82,7 +92,7 @@ on:
         default: ''
         type: string
       DOWNLOAD_ARTIFACT_PATH:
-        description: 'Path to extract the downloaded artifact to'
+        description: 'Path to extract the downloaded artifact to. Use an absolute path outside the checkout, such as /tmp/<name>: an empty path extracts into the workspace, and the clean git tree check at the end of the job then fails on any file .gitignore does not cover.'
         required: false
         default: ''
         type: string
@@ -112,9 +122,17 @@ jobs:
     timeout-minutes: 90
     env:
       IAC_GITHUB_API_TOKENS: ${{ secrets.iac-github-api-tokens }} # only used in non-enterprise situations when not using full fledged Secrets Manager
+      PULUMI_SKIP_CHECKPOINTS: ${{ inputs.SKIP_PULUMI_CHECKPOINTS }}
     steps:
+      - name: Allow skipping checkpoints only on a stack that gets destroyed
+        # losing the state of a long-lived stack would leave its resources unmanaged
+        if: ${{ inputs.SKIP_PULUMI_CHECKPOINTS && !inputs.PULUMI_DESTROY_BEFORE && !inputs.PULUMI_DESTROY_AFTER }}
+        run: |
+          echo "::error::SKIP_PULUMI_CHECKPOINTS is set, so PULUMI_DESTROY_BEFORE or PULUMI_DESTROY_AFTER must be set too"
+          exit 1
+
       - name: Checkout code
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.CHECKOUT_REF }}
 
@@ -125,7 +143,7 @@ jobs:
           skip-installing-pulumi-cli: true # at the moment, we're more specifically installing the Pulumi CLI just in the target directory inside the pulumi_ephemeral_deploy action
 
       - name: Download Artifact
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         if: ${{ inputs.DOWNLOAD_ARTIFACT_NAME != '' }}
         with:
           name: ${{ inputs.DOWNLOAD_ARTIFACT_NAME }}
@@ -139,7 +157,7 @@ jobs:
 
       - name: Pulumi Initial Destroy to cleanup any leftovers
         uses: ./.github/actions/pulumi_ephemeral_deploy
-        if: ${{ inputs.PULUMI_DESTROY && !inputs.SKIP_INITIAL_PULUMI_DESTROY }}
+        if: ${{ inputs.PULUMI_DESTROY_BEFORE }}
         with:
           project-dir: ${{ inputs.PROJECT_DIR }}
           deploy-script-module-name: ${{ inputs.DEPLOY_SCRIPT_MODULE_NAME }}
@@ -148,7 +166,7 @@ jobs:
           deploy-script-name: ${{ inputs.DEPLOY_SCRIPT_NAME }}
           aws-region: ${{ inputs.AWS_REGION }}
           aws-account-id: ${{ inputs.AWS_ACCOUNT_ID }}
-          cli-action: "--destroy"
+          cli-action: "--destroy --ignore-missing-stack"
 
       - name: Preview
         uses: ./.github/actions/pulumi_ephemeral_deploy
@@ -192,7 +210,7 @@ jobs:
 
       - name: Pulumi Final Destroy
         uses: ./.github/actions/pulumi_ephemeral_deploy
-        if: ${{ inputs.PULUMI_DESTROY && !inputs.SKIP_FINAL_PULUMI_DESTROY }}
+        if: ${{ inputs.PULUMI_DESTROY_AFTER }}
         with:
           project-dir: ${{ inputs.PROJECT_DIR }}
           deploy-script-module-name: ${{ inputs.DEPLOY_SCRIPT_MODULE_NAME }}
@@ -202,3 +220,5 @@ jobs:
           aws-region: ${{ inputs.AWS_REGION }}
           aws-account-id: ${{ inputs.AWS_ACCOUNT_ID }}
           cli-action: "--destroy"
+
+      - uses: ./.github/actions/confirm-git-tree-clean

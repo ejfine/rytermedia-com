@@ -1,3 +1,10 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
 version: 2
 updates:
   - package-ecosystem: "devcontainers"
@@ -20,8 +27,18 @@ updates:
       time: "16:00"
     open-pull-requests-limit: 5
     ignore:
-      - dependency-name: "boto3" # boto3 gets patch updates way too frequently and they're usually not important
+      - dependency-name: "*"
         update-types:
+          - "version-update:semver-patch" # we don't want to be bothered with patch updates for anything except security updates
+      - dependency-name: "boto3*" # boto3 and boto3-stubs must stay on the same version, which Dependabot doesn't ensure. The template moves both where it pins them; elsewhere, raise them together by hand
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "pyrefly" # code shared from the template is type-checked with this version, so a newer one could report errors that have to be fixed in the template
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
           - "version-update:semver-patch"
       - dependency-name: "sphinx*" # read-the-docs uses specific versions of sphinx, so we generally want to stay tightly pinned unless there's a major version change
         update-types:
