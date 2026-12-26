@@ -14,25 +14,19 @@
       // https://github.com/devcontainers/features/blob/main/src/git-lfs/README.md
       "autoPull": false
     },
-    "ghcr.io/devcontainers/features/aws-cli:1.1.2": {
+    "ghcr.io/devcontainers/features/aws-cli:1.2.0": {
       // https://github.com/devcontainers/features/blob/main/src/aws-cli/devcontainer-feature.json
       // view latest version https://raw.githubusercontent.com/aws/aws-cli/v2/CHANGELOG.rst
-      "version": "2.34.34"
+      "version": "2.36.49"
     },
-    "ghcr.io/devcontainers/features/python:1.8.0": {
-      // https://github.com/devcontainers/features/blob/main/src/python/devcontainer-feature.json
-      "version": "3.13.2",
-      "installTools": false,
-      "optimize": true
-    },
-    "ghcr.io/devcontainers/features/node:2.0.0": {
+    "ghcr.io/devcontainers/features/node:2.1.0": {
       // https://github.com/devcontainers/features/blob/main/src/node/devcontainer-feature.json
       "version": "24.7.0",
-      "pnpmVersion": "11.5.0",
-      "nvmVersion": "0.40.4",
+      "pnpmVersion": "12.9.1",
+      "nvmVersion": "0.40.5"
     },
     // https://github.com/anthropics/devcontainer-features/blob/main/src/claude-code/devcontainer-feature.json
-    "ghcr.io/anthropics/devcontainer-features/claude-code:1.0.5": {},
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1.0.5": {}
   },
   "customizations": {
     "vscode": {
@@ -41,22 +35,22 @@
         "-AmazonWebServices.aws-toolkit-vscode", // the AWS CLI feature installs this automatically, but it's causing problems in VS Code
         // basic tooling
         // "eamodio.gitlens@15.5.1",
-        "coderabbit.coderabbit-vscode@0.19.2",
+        "coderabbit.coderabbit-vscode@0.26.1",
         "ms-vscode.live-server@0.5.2025051301",
         "MS-vsliveshare.vsliveshare@1.0.5905",
-        "github.copilot@1.388.0",
-        "github.copilot-chat@0.44.2",
-        "anthropic.claude-code@2.1.145",
+        "anthropic.claude-code@2.1.283",
 
         // Python
-        "ms-python.python@2026.5.2026032701",
-        "ms-python.vscode-pylance@2026.2.100",
+        "-ms-python.vscode-pylance", // pyrefly is the language server for this project; ms-python.python auto-installs Pylance via its extension pack, and Pylance then warns on every boot that it's disabled
+        "ms-python.python@2026.5.2026052901",
+        "meta.pyrefly@1.4.0",
         "ms-vscode-remote.remote-containers@0.414.0",
-        "charliermarsh.ruff@2026.44.0",
+        "charliermarsh.ruff@2026.84.0",
 
         // VueJS
         "vue.volar@3.2.5",
         "vitest.explorer@1.36.0",
+        "esbenp.prettier-vscode@12.4.0",
 
         // All javascript
         "dbaeumer.vscode-eslint@3.0.24",
@@ -66,7 +60,7 @@
         "samuelcolvin.jinjahtml@0.20.0",
         "tamasfe.even-better-toml@0.19.2",
         "emilast.LogFileHighlighter@3.3.3",
-        "esbenp.prettier-vscode@12.4.0"
+        "biomejs.biome@2026.8.190716"
       ],
       "settings": {
         "editor.accessibilitySupport": "off", // turn off sounds
@@ -78,18 +72,26 @@
           "editor.formatOnSave": true,
           "editor.defaultFormatter": "charliermarsh.ruff"
         },
+        "python.terminal.activateEnvironment": false, // uv manages the environment
         "ruff.nativeServer": "on",
         // TODO: see if there's a way to specify different configurations for different folders
-        "ruff.configuration": "/workspaces/rytermedia-com/ruff-non-src.toml", // use the non-src configuration since it's less restrictive and won't show false positives and underline things
-        "[jsonc][json][javascript][typescript][graphql][css][scss][html][vue]": {
+        "ruff.configuration": "/workspaces/rytermedia-com/.config/ruff-non-src.toml", // use the non-src configuration since it's less restrictive and won't show false positives and underline things
+        "python.pyrefly.configPath": "/workspaces/rytermedia-com/.config/pyrefly.toml",
+        "biome.configurationPath": "/workspaces/rytermedia-com/.config/biome.jsonc",
+        "[jsonc][json][javascript][typescript][graphql][css]": {
+          "editor.defaultFormatter": "biomejs.biome",
+          "editor.formatOnSave": true
+        },
+        "prettier.configPath": "/workspaces/rytermedia-com/.config/.prettierrc",
+        "[vue][html]": {
           "editor.defaultFormatter": "esbenp.prettier-vscode",
           "editor.formatOnSave": true
         }
       }
-    },
+    }
   },
   "initializeCommand": "sh .devcontainer/initialize-command.sh",
   "onCreateCommand": "sh .devcontainer/on-create-command.sh",
   "postStartCommand": "sh .devcontainer/post-start-command.sh"
-  // Devcontainer context hash (do not manually edit this, it's managed by a pre-commit hook): 320ce736 # spellchecker:disable-line
+  // Devcontainer context hash (do not manually edit this, it's managed by a pre-commit hook): a1b66c26 # spellchecker:disable-line
 }

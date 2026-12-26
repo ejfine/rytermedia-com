@@ -1,3 +1,10 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-base-template.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
 name: CI
 
 on:
@@ -6,6 +13,7 @@ on:
       - 'gh-readonly-queue/**' # don't run (again) when on these special branches created during merge groups; the `on: merge_group` already triggers it.
   merge_group:
   pull_request:
+  workflow_dispatch: # a manual run executes every job for the chosen branch, as information only: it posts no required-check
 
 env:
   PYTHONUNBUFFERED: True
@@ -31,11 +39,83 @@ jobs:
       should-run: ${{ steps.check.outputs.should-run }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - id: check
         uses: ./.github/actions/check-skip-duplicates
+
+  changes:
+    name: Classify changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read # dorny/paths-filter reads a PR's file list through the API
+    outputs:
+      # One boolean per class in .github/path-filters.yaml, as a JSON object:
+      # fromJSON(needs.changes.outputs.classes).<class>
+      classes: ${{ steps.resolve.outputs.classes }}
+    steps:
+      - name: Decide whether the diff matters at all
+        id: policy
+        env:
+          # The default branch always runs everything, so a class that was wrong on a feature branch or in the merge
+          # queue is still caught there. A manual run is the way to get that full run for one branch.
+          FORCED_BY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'the default branch' || github.event_name == 'workflow_dispatch' && 'a manual run' || '' }}
+        run: |
+          echo "forced_by=$FORCED_BY" >> "$GITHUB_OUTPUT"
+          if [ -n "$FORCED_BY" ]; then
+            echo "run_everything=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_everything=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # On push and merge_group events dorny/paths-filter compares against a base commit through git. Without
+          # persisted credentials it cannot fetch that commit from a private repository, so the full history is cloned
+          # up front and the base is already present locally.
+          # TODO: a full clone gets slow once a repository's history is large. Consider fetching only the base commit
+          # instead: resolve it (merge_group.base_sha, or the merge base from the compare API on push), fetch it at
+          # depth 1 with a one-off auth header that is never persisted, and pass it to the filter as `base`.
+          fetch-depth: 0
+
+      - name: Match the changed files against the path classes
+        if: steps.policy.outputs.run_everything != 'true'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: .github/path-filters.yaml
+          predicate-quantifier: some-with-excludes
+          list-files: json
+
+      - name: Resolve the class outputs
+        id: resolve
+        env:
+          RUN_EVERYTHING: ${{ steps.policy.outputs.run_everything }}
+          FORCED_BY: ${{ steps.policy.outputs.forced_by }}
+          # Holds file names from the PR, so it only ever travels through env and jq, never a shell expansion
+          FILTER_OUTPUTS: ${{ toJSON(steps.filter.outputs) }}
+        run: |
+          # A code file that no other class claims forces every class on: an unclassified path can affect anything, so
+          # nothing may be skipped because of it.
+          classes=$(yq 'keys | .[]' .github/path-filters.yaml)
+          jq -n --arg run_everything "$RUN_EVERYTHING" --arg forced_by "$FORCED_BY" --argjson outputs "$FILTER_OUTPUTS" --arg classes "$classes" '
+            def files($class): $outputs[$class + "_files"] // "[]" | fromjson;
+            ($classes | split("\n") | map(select(length > 0))) as $classes
+            | (files("code") - ([$classes[] | select(. != "code") | files(.)] | add // [])) as $unclassified
+            | ($run_everything == "true" or ($unclassified | length) > 0) as $force
+            | {
+                forced_by: $forced_by,
+                unclassified: $unclassified,
+                classes: ([$classes[] | {key: ., value: ($force or $outputs[.] == "true")}] | from_entries)
+              }
+          ' > "$RUNNER_TEMP/resolved.json"
+          echo "classes=$(jq -c .classes "$RUNNER_TEMP/resolved.json")" >> "$GITHUB_OUTPUT"
+          jq -r '"classes: \(.classes)", (if .forced_by != "" then "every class forced on by \(.forced_by)" elif (.unclassified | length) > 0 then "every class forced on by unclassified paths:", .unclassified[] else empty end)' "$RUNNER_TEMP/resolved.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint:
     needs:
@@ -50,16 +130,50 @@ jobs:
     with:
       python-version: 3.13.2
 
-  build-app-frontend:
+  unit-test-infrastructure:
     needs:
       - check-skip-duplicate
+      - changes
       - lint
-    if: needs.check-skip-duplicate.outputs.should-run == 'true'
+    if: needs.check-skip-duplicate.outputs.should-run == 'true' && fromJSON(needs.changes.outputs.classes).code # the pulumi jobs need this one, so they are skipped along with it
     timeout-minutes: 8
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install latest versions of python packages
+        uses: ./.github/actions/install_deps
+        with:
+          python-version: 3.13.2
+          skip-installing-ssm-plugin-manager: true
+          skip-installing-pulumi-cli: true
+
+      - name: Unit test
+        run: uv --directory=infrastructure run pytest tests/unit --durations=5 --cov-config=../.config/.coveragerc
+
+      - name: Upload test coverage on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: infrastructure-test-coverage
+          path: infrastructure/coverage-report-pytest
+          if-no-files-found: error
+          retention-days: 5
+
+  build-app-frontend:
+    needs:
+      - check-skip-duplicate
+      - changes
+      - lint
+    if: needs.check-skip-duplicate.outputs.should-run == 'true' && fromJSON(needs.changes.outputs.classes).code # the pulumi jobs need this one, so they are skipped along with it
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
 
       - name: Install latest versions of node packages
         uses: ./.github/actions/install_deps
@@ -84,7 +198,7 @@ jobs:
         run: pnpm --dir=rytermedia_app generate
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: app-frontend-static-assets
           path: rytermedia_app/.output/public/**/*
@@ -97,6 +211,7 @@ jobs:
     uses: ./.github/workflows/pulumi-aws.yml
     needs:
       - build-app-frontend
+      - unit-test-infrastructure
       - check-skip-duplicate
     if: needs.check-skip-duplicate.outputs.should-run == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.ref == 'refs/heads/main')
     permissions:
@@ -129,37 +244,57 @@ jobs:
       - get-values
       - lint
       - build-app-frontend
+      - unit-test-infrastructure
       - pulumi-prod
       - check-skip-duplicate
+      - changes
       - confirm-on-tagged-copier-template
     permissions:
       statuses: write # needed for updating status on Dependabot PRs
     if: always()
     steps:
       - name: fail if prior job failure
+        # Iterating the needs context keeps this gate from drifting out of sync with the job list above
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          success_pattern="^(skipped|success)$" # these are the possibilities: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context
+          # these are the possibilities: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context
+          not_ok=$(jq -r 'to_entries[] | select(.value.result | test("^(skipped|success)$") | not) | .key' <<<"$NEEDS")
 
-          if [[ ! "${{ needs.get-values.result }}" =~ $success_pattern ]] ||
-            [[ ! "${{ needs.check-skip-duplicate.result }}" =~ $success_pattern ]] ||
-            [[ ! "${{ needs.lint.result }}" =~ $success_pattern ]] ||
-            [[ ! "${{ needs.build-app-frontend.result }}" =~ $success_pattern ]] ||
-            [[ ! "${{ needs.pulumi-prod.result }}" =~ $success_pattern ]] ||
-            [[ ! "${{ needs.confirm-on-tagged-copier-template.result }}" =~ $success_pattern ]]; then
-            echo "❌ One or more jobs did not finish with skipped or success"
+          if [[ -n "$not_ok" ]]; then
+            echo "❌ One or more jobs did not finish with skipped or success:"
+            echo "$not_ok"
             exit 1
           fi
           echo "✅ All jobs finished with skipped or success"
 
-      - name: Mark the required-check as succeeded so the PR can be merged
+      - name: Post the required-check status
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          # A status belongs to a commit: the PR's head commit on pull_request events, the merge group's head on
+          # merge_group events, whose payload carries no pull_request at all.
+          COMMIT_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+          TEMPLATE_TAGGED: ${{ needs.confirm-on-tagged-copier-template.outputs.tagged }}
+          UNTAGGED_COMMITS: ${{ needs.confirm-on-tagged-copier-template.outputs.untagged-commits }}
         run: |
+          # An untagged copier _commit is expected while a template change is under development, so it holds the
+          # required-check as pending (blocking the merge) rather than failing the run.
+          STATE=success
+          DESCRIPTION="✅ All required checks passed in the job triggered by ${{ github.event_name }}"
+          if [ "$TEMPLATE_TAGGED" == "false" ]; then
+            STATE=pending
+            read -ra COMMITS <<< "$UNTAGGED_COMMITS"
+            DESCRIPTION="⏳ _commit ${UNTAGGED_COMMITS} is untagged; re-pin to a release tag to merge"
+            # a status description over 140 characters is rejected, and the check's warnings already name each file
+            if [ ${#COMMITS[@]} -gt 1 ]; then
+              DESCRIPTION="⏳ ${#COMMITS[@]} copier _commit values are untagged; re-pin to release tags to merge"
+            fi
+          fi
           gh api \
             -X POST -H "Accept: application/vnd.github.v3+json" \
-            "${{ github.event.pull_request.statuses_url }}" \
-            -f state=success -f context="required-check" -f description="✅ All required checks passed in the job triggered by pull_request" \
+            "/repos/${{ github.repository }}/statuses/${COMMIT_SHA}" \
+            -f state="$STATE" -f context="required-check" -f description="$DESCRIPTION" \
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Mark updated dependabot hash commit as succeeded

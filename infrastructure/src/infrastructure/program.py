@@ -1,8 +1,16 @@
+# ============== WARNING ==============================================================================
+# File is managed by copier template: gh:LabAutomationAndScreening/copier-nuxt-static-aws.git
+# See .config/.copier-managed-files.json for details.
+#
+# You are welcome to make changes to this file in your repo if they are custom to your project,
+# but if the change should be shared with other projects, please backport it to the template repo.
+# =====================================================================================================
+# pragma: exclude file # mostly wires Pulumi resources together, and nothing tests its helper functions yet; take this line out once something does
 import hashlib
+import json
 import logging
 import mimetypes
 import os
-from collections.abc import Sequence
 from pathlib import Path
 
 import pulumi
@@ -18,7 +26,7 @@ from pulumi import Resource
 from pulumi import ResourceOptions
 from pulumi import export
 from pulumi_aws.acm import Certificate
-from pulumi_aws.acm.outputs import CertificateDomainValidationOption
+from pulumi_aws.cloudfront import Function
 from pulumi_aws.iam import GetPolicyDocumentStatementArgs
 from pulumi_aws.iam import GetPolicyDocumentStatementPrincipalArgs
 from pulumi_aws.iam import get_policy_document
@@ -27,11 +35,41 @@ from pulumi_aws_native import cloudfront
 from pulumi_aws_native import s3
 from pulumi_command.local import Command
 
+from .custom_domain import get_custom_domain
 from .jinja_constants import APP_DIRECTORY_NAME
 from .jinja_constants import APP_DOMAIN_NAME
-from .jinja_constants import ATTACH_ACM_CERT_TO_CLOUDFRONT
+from .jinja_constants import ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT
+from .jinja_constants import ATTACH_STAGING_ACM_CERT_TO_CLOUDFRONT
+from .jinja_constants import REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN
+from .jinja_constants import USE_STAGING_CUSTOM_DOMAIN
 
 RAW_DOMAIN_NAME = APP_DOMAIN_NAME.removeprefix("www.")
+
+# CloudFront Functions (cloudfront-js-2.0) run in a restricted JavaScript runtime at the edge for every viewer request,
+# so this stays dependency-free. BARE_DOMAIN and APP_DOMAIN are prepended as variable declarations when it is deployed.
+# rawQueryString() is the query string exactly as the viewer sent it (undefined when the URL has no `?`); the parsed
+# request.querystring object would lose the parameters' order.
+# TODO: once this template has an E2E harness that runs against a deployed stack, cover the redirect there:
+#   - https://<bare>/path?b=2&a=1 answers 301 with Location https://<app>/path?b=2&a=1 (path and parameter order kept)
+#   - a URL ending in a bare `?`, and one with no query string at all
+#   - a request for the app domain passes through and is served (200)
+#   - http://<bare> ends at https://<app>
+BARE_DOMAIN_REDIRECT_FUNCTION_BODY = """
+function handler(event) {
+    var request = event.request;
+    if (request.headers.host.value !== BARE_DOMAIN) {
+        return request;
+    }
+    var querystring = request.rawQueryString();
+    return {
+        statusCode: 301,
+        statusDescription: "Moved Permanently",
+        headers: {
+            location: { value: "https://" + APP_DOMAIN + request.uri + (querystring === undefined ? "" : "?" + querystring) },
+        },
+    };
+}
+"""
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +78,11 @@ repo_root = Path(__file__).parent.parent.parent.parent
 
 def _get_mime_type(file_path: Path) -> str:
     content_type, _ = mimetypes.guess_type(file_path)
+    if content_type is None:
+        return "application/octet-stream"
     if content_type == "text/javascript":
         return "application/javascript"  # for some reason in CI, it was returning text/javascript
-    return content_type or "application/octet-stream"
+    return content_type
 
 
 def _compute_directory_hash(base_dir: Path) -> str:
@@ -136,30 +176,68 @@ def pulumi_program() -> None:
     )
     _ = s3.BucketPolicy(
         append_resource_suffix("app-website"),
-        bucket=app_website_bucket.bucket_name,  # pyright: ignore[reportArgumentType] # it doesn't seem like it's possible for the bucket name to actually be Output[None]...not sure why the typing suggests that...and not sure a way to assert about Output subtypes
+        bucket=app_website_bucket.bucket_name,
         policy_document=policy_json,
     )
     static_files_dir = repo_root / APP_DIRECTORY_NAME / ".output" / "public"
 
     all_uploads = _upload_assets_to_s3(bucket_id=app_website_bucket.id, base_dir=static_files_dir)
     if env in PROTECTED_ENVS:
-        certificate = Certificate(
-            append_resource_suffix("certificate"),
-            domain_name=f"*.{RAW_DOMAIN_NAME}",
-            validation_method="DNS",
-            region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)
-            tags=common_tags(),
+        custom_domain = get_custom_domain(
+            env=env,
+            app_domain_name=APP_DOMAIN_NAME,
+            redirect_bare_domain_to_app_domain=REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN,
+            attach_production_acm_cert=ATTACH_PRODUCTION_ACM_CERT_TO_CLOUDFRONT,
+            use_staging_custom_domain=USE_STAGING_CUSTOM_DOMAIN,
+            attach_staging_acm_cert=ATTACH_STAGING_ACM_CERT_TO_CLOUDFRONT,
         )
         origin_id = "S3OriginMyBucket"
         origin_domain = app_website_bucket.website_url.apply(lambda full_url: full_url.removeprefix("http://"))
         viewer_certificate = cloudfront.DistributionViewerCertificateArgs(cloud_front_default_certificate=True)
-        aliases = [APP_DOMAIN_NAME] if ATTACH_ACM_CERT_TO_CLOUDFRONT else []
-        if ATTACH_ACM_CERT_TO_CLOUDFRONT:
-            viewer_certificate = cloudfront.DistributionViewerCertificateArgs(  # TODO: determine if this needs to be attached to EVERY distribution, or just a single distribution unrelated to the actual bucket
-                acm_certificate_arn=certificate.arn,
-                ssl_support_method="sni-only",
-                minimum_protocol_version="TLSv1.2_2021",
+        aliases: list[str] = []
+        function_associations: list[cloudfront.DistributionFunctionAssociationArgs] | None = (
+            None  # None rather than [] so stacks without the redirect see no diff
+        )
+        if custom_domain is not None:
+            # Changing the certificate's names replaces it, which CloudFront rejects while the new certificate is still
+            # pending validation. So change APP_DOMAIN_NAME or REDIRECT_BARE_DOMAIN_TO_APP_DOMAIN only in a deploy where
+            # is_certificate_ready_to_attach is False for every environment, and re-attach in a later deploy once the new
+            # certificates are ISSUED.
+            certificate = Certificate(
+                append_resource_suffix("certificate"),
+                domain_name=custom_domain.certificate_domain_name,
+                subject_alternative_names=custom_domain.certificate_subject_alternative_names,
+                validation_method="DNS",
+                region="us-east-1",  # ACM certificates for CloudFront must be in us-east-1 (see: https://docs.aws.amazon.com/acm/latest/userguide/acm-services.html#acm-cloudfront)
+                tags=common_tags(),
             )
+            # Copied by hand into the DNS record that validates the certificate, which ACM checks again at every renewal.
+            # The name is the full one, so leave off the DNS zone's own name where the DNS provider adds it.
+            export("CERTIFICATE-CNAME-NAME", certificate.domain_validation_options[0].resource_record_name)
+            export("CERTIFICATE-CNAME-VALUE", certificate.domain_validation_options[0].resource_record_value)
+            if custom_domain.is_certificate_ready_to_attach:
+                aliases.append(custom_domain.app_hostname)
+                viewer_certificate = cloudfront.DistributionViewerCertificateArgs(
+                    acm_certificate_arn=certificate.arn,
+                    ssl_support_method="sni-only",
+                    minimum_protocol_version="TLSv1.2_2021",
+                )
+            if custom_domain.bare_domain_to_redirect is not None:
+                bare_domain_redirect = Function(
+                    append_resource_suffix("bare-domain-redirect"),
+                    name=append_resource_suffix("bare-domain-redirect"),
+                    runtime="cloudfront-js-2.0",
+                    comment="Redirects the bare domain to the app domain",
+                    code=f"var BARE_DOMAIN = {json.dumps(custom_domain.bare_domain_to_redirect)};\nvar APP_DOMAIN = {json.dumps(custom_domain.app_hostname)};\n{BARE_DOMAIN_REDIRECT_FUNCTION_BODY}",
+                    publish=True,
+                )
+                if custom_domain.is_certificate_ready_to_attach:
+                    aliases.append(custom_domain.bare_domain_to_redirect)
+                    function_associations = [
+                        cloudfront.DistributionFunctionAssociationArgs(
+                            event_type="viewer-request", function_arn=bare_domain_redirect.arn
+                        )
+                    ]
         app_cloudfront = cloudfront.Distribution(
             append_resource_suffix("app"),
             distribution_config=cloudfront.DistributionConfigArgs(
@@ -183,6 +261,8 @@ def pulumi_program() -> None:
                     viewer_protocol_policy="redirect-to-https",
                     allowed_methods=["GET", "HEAD"],
                     cached_methods=["GET", "HEAD"],
+                    compress=True,
+                    function_associations=function_associations,
                     forwarded_values=cloudfront.DistributionForwardedValuesArgs(
                         query_string=False, cookies=cloudfront.DistributionCookiesArgs(forward="none")
                     ),
@@ -198,7 +278,8 @@ def pulumi_program() -> None:
             tags=common_tags_native(),
         )
 
-        export("app-cloudfront-domain-name", app_cloudfront.domain_name)
+        # Copied by hand into the DNS record of each domain name in `aliases`, which stops working if this value changes.
+        export("APP-CLOUDFRONT-DOMAIN-NAME", app_cloudfront.domain_name)
         _ = Command(
             append_resource_suffix("app-cloudfront-invalidation"),
             create=app_cloudfront.id.apply(
@@ -208,12 +289,3 @@ def pulumi_program() -> None:
             ),
             opts=ResourceOptions(depends_on=all_uploads),
         )
-
-        def _extract_host(options: Sequence[CertificateDomainValidationOption]) -> str:
-            record_name = options[0].resource_record_name
-            assert record_name is not None
-            return record_name.removesuffix(f".{RAW_DOMAIN_NAME}.")
-
-        cname_host = certificate.domain_validation_options.apply(_extract_host)
-        export("certificate-cname-host", cname_host)
-        export("certificate-cname-value", certificate.domain_validation_options[0].resource_record_value)
